@@ -1,6 +1,6 @@
 # Arch Install Script
 
-Interactive Arch Linux installer for **existing, manually prepared partitions**. Supports plain ext4 or an existing LUKS container with ext4 inside, UEFI or BIOS boot, and an optional GNOME desktop.
+Interactive Arch Linux installer for manually prepared partitions, with an opt-in whole-disk formatting mode for legacy BIOS. Manual mode supports plain ext4 or existing LUKS with ext4 inside, and either UEFI or BIOS boot.
 
 The entry point in this repository is `arch_install.sh`.
 
@@ -8,7 +8,7 @@ The entry point in this repository is `arch_install.sh`.
 
 **Installation deletes all existing contents of the selected root filesystem and, when selected, the separate `/boot` filesystem. Back up their contents first.** This includes home directories stored inside root.
 
-The script does not partition disks, create filesystems, create LUKS containers, or initialize swap. Prepare these yourself before running it.
+Without `--format-drive`, the script does not partition disks or create filesystems. It never creates LUKS containers or initializes swap. **`--format-drive` destroys the selected disk's existing partition table and data.**
 
 - The EFI system partition (ESP) is preserved, but GRUB adds or updates the selected bootloader vendor directory and may change firmware boot entries. Choose a distinct `--bootloader-id` when sharing an ESP with another installation.
 - BIOS installation writes GRUB to the selected whole disk and its embedding area. It is not a read-only operation.
@@ -23,7 +23,7 @@ Run installation as root from a current **Arch Linux live ISO**, with working ne
 
 The live environment must provide Bash, `lsblk`, `blkid`, `cryptsetup`, `findmnt`, `swapon`, `realpath`, `mount`, `mountpoint`, `pacstrap`, `genfstab`, `arch-chroot`, `find`, `rm`, and `awk`. BIOS/GPT validation also requires `wipefs`. The chroot uses standard Arch configuration tools, including `sed`.
 
-Device preparation is manual:
+For manual installation, prepare these devices first:
 
 | Role | Required preparation |
 | --- | --- |
@@ -98,6 +98,23 @@ The script detects LUKS automatically. `--root-luks` is a backward-compatible al
 
 ### BIOS/MBR, plain root, unified boot
 
+For a dedicated legacy BIOS disk, boot the Arch ISO in BIOS mode, then identify
+the disk by size, model, and serial (`lsblk -d -o PATH,SIZE,MODEL,SERIAL`).
+Replace `/dev/sda` if necessary. Preview first:
+
+```bash
+bash ./arch_install.sh --format-drive /dev/sda --hostname build2 \
+  --cpu-ucode intel-ucode --no-gnome --dry-run
+```
+
+Remove `--dry-run` and type `ERASE /dev/sda AND INSTALL ARCH` only if the
+disk is correct and backed up. This creates MBR with a single ext4 root
+partition starting at 1 MiB, keeps `/boot` inside root, omits swap, and
+installs BIOS GRUB to the whole disk. This mode needs `sfdisk`, `udevadm`,
+and `mkfs.ext4`. UEFI installations still require manual preparation.
+
+For an already prepared ext4 partition, use the manual mode instead:
+
 ```bash
 bash arch_install.sh --root /dev/sda2 --boot NA --swap /dev/sda1 \
   --boot-mode bios --bios-disk /dev/sda --no-gnome
@@ -125,6 +142,7 @@ Value-taking options accept either `--option VALUE` or `--option=VALUE`. CLI val
 | `--efi DEV` | Prompt in UEFI mode only | `EFI_PART` |
 | `--boot-mode MODE` | `auto`, detects current firmware; also `uefi` or `bios` | `BOOT_MODE` |
 | `--bios-disk DISK` | Required in BIOS mode only | `BIOS_DISK` |
+| `--format-drive DISK` | Opt-in legacy BIOS whole-disk format; incompatible with manual device selections | — |
 | `--mapper NAME` | `cryptroot`; must not already exist | `ROOT_MAPPER_NAME` |
 | `--hostname NAME` | `archlinux` | `HOSTNAME` |
 | `--username NAME` | `benevantmathew` | `USERNAME` |

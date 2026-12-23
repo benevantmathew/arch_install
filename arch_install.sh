@@ -5,7 +5,7 @@
 #  Created: 2026-10-05
 #  Release: v1.0
 #  Email: benevantmathewv@gmail.com
-#  Purpose: # Reuse-only Arch installer. Partitioning/filesystem creation is deliberately manual.
+#  Purpose: Arch installer with manual layouts and opt-in BIOS disk formatting.
 # ======================================================
 # shellcheck disable=SC1091
 # ======================================================
@@ -27,13 +27,14 @@ TARGET_MOUNT="${TARGET_MOUNT:-/mnt}"
 CPU_UCODE="${CPU_UCODE:-amd-ucode}"
 INSTALL_GNOME="${INSTALL_GNOME:-true}"
 DRY_RUN=false
+FORMAT_DRIVE=""
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
 Usage: arch_install.sh [options]
-Run from an Arch live ISO with working networking. MANUALLY partition and
-prepare all filesystems/LUKS/swap first. This installer NEVER formats, creates
-LUKS containers or initializes swap. It DOES DELETE existing root and separate
+Run from an Arch live ISO with working networking. Prepare filesystems manually
+unless using --format-drive, which ERASES the entire disk and creates one ext4
+partition for legacy BIOS. The manual path DOES DELETE existing root and separate
 /boot contents after an exact confirmation. ESP contents are preserved (GRUB
 adds/updates its selected vendor directory). Review devices carefully.
 
@@ -45,6 +46,9 @@ Options (also accept --option=value):
   --efi DEV             Existing vfat ESP, UEFI only; mounted at /boot/efi
   --boot-mode MODE      auto (firmware detection), uefi or bios
   --bios-disk DISK      BIOS only: whole disk containing root and separate /boot
+  --format-drive DISK   Legacy BIOS only: erase disk, create MBR and one ext4
+                       root partition (unified /boot, no swap, no encryption).
+                       Do not combine with manual disk/partition selections.
   --mapper NAME         New LUKS mapper name (default cryptroot); existing rejected
   --hostname NAME       Default archlinux
   --username NAME       Default benevantmathew
@@ -66,7 +70,7 @@ Environment defaults (CLI overrides):
   CPU_UCODE=amd-ucode INSTALL_GNOME=true (or false)
 Unset device roles prompt for /dev/path, UUID=..., PARTUUID=..., LABEL=...,
 menu number, or 'list'. Optional boot/swap prompts accept NA (blank means NA).
-BIOS disk is required in BIOS mode; EFI is required only in UEFI mode.
+Manual BIOS mode requires a whole disk; UEFI requires an ESP.
 Closed stdin (EOF) aborts, including at confirmation.
 
 Supported layouts and boundaries:
@@ -84,7 +88,7 @@ Supported layouts and boundaries:
   Already-mounted devices/descendants and swap-in-use are rejected except
   selected existing plain swap may be reused (not reinitialized or activated).
   Selected roles must be distinct partitions, not disks/mappers/LVM devices.
-  No automatic partitioning, mkfs, luksFormat, or mkswap. Target mounts and a
+  No partitioning or mkfs without --format-drive. Target mounts and a
   newly opened mapper remain available for inspection when finished/on error.
 
 Examples (replace devices with your own; add --dry-run to inspect first):
@@ -100,6 +104,8 @@ Examples (replace devices with your own; add --dry-run to inspect first):
   # BIOS/MBR, plain unified root:
   bash arch_install.sh --root /dev/sda2 --boot NA --swap /dev/sda1 \
     --boot-mode bios --bios-disk /dev/sda --no-gnome
+  # BIOS whole-disk format preview (remove --dry-run only after verifying the disk):
+  ./arch_install.sh --format-drive /dev/sda --cpu-ucode intel-ucode --no-gnome --dry-run
   # BIOS/GPT, LUKS; sda1 must already be unformatted bios_grub:
   bash arch_install.sh --root /dev/sda3 --boot /dev/sda2 --swap NA \
     --boot-mode bios --bios-disk /dev/sda --cpu-ucode NA
@@ -113,7 +119,7 @@ while (($#)); do
             [[ "$1" == "$opt" ]] || fail "$opt takes no value"
             case "$opt" in --gnome) INSTALL_GNOME=true;; --no-gnome) INSTALL_GNOME=false;; --dry-run) DRY_RUN=true;; esac
             shift; continue ;;
-        --efi|--boot|--root|--root-luks|--swap|--boot-mode|--bios-disk|--mapper|--hostname|--username|--bootloader-id|--timezone|--locale|--target-mount|--cpu-ucode) ;;
+        --efi|--boot|--root|--root-luks|--swap|--boot-mode|--bios-disk|--format-drive|--mapper|--hostname|--username|--bootloader-id|--timezone|--locale|--target-mount|--cpu-ucode) ;;
         *) fail "unknown option: $1 (see --help)" ;;
     esac
     if [[ "$1" == *=* ]]; then value=${1#*=}; shift
@@ -126,6 +132,7 @@ while (($#)); do
         --efi) EFI_PART=$value;; --boot) BOOT_PART=$value;;
         --root|--root-luks) ROOT_PART=$value;; --swap) SWAP_PART=$value;;
         --boot-mode) BOOT_MODE=$value;; --bios-disk) BIOS_DISK=$value;;
+        --format-drive) [[ -z "$FORMAT_DRIVE" ]] || fail '--format-drive may only be specified once'; FORMAT_DRIVE=$value;;
         --mapper) ROOT_MAPPER_NAME=$value;; --hostname) HOSTNAME=$value;;
         --username) USERNAME=$value;; --bootloader-id) BOOTLOADER_ID=$value;;
         --timezone) TIMEZONE=$value;; --locale) LOCALE=$value;;
@@ -155,6 +162,10 @@ for cmd in lsblk blkid cryptsetup findmnt swapon realpath; do
 done
 if [[ "$BOOT_MODE" == auto ]]; then
     if [[ -d /sys/firmware/efi ]]; then BOOT_MODE=uefi; else BOOT_MODE=bios; fi
+fi
+if [[ -n "$FORMAT_DRIVE" ]]; then
+    [[ "$BOOT_MODE" == bios && ! -d /sys/firmware/efi ]] || fail '--format-drive requires a legacy BIOS live boot; prepare UEFI partitions manually'
+    [[ -z "$ROOT_PART$BOOT_PART$SWAP_PART$EFI_PART$BIOS_DISK" ]] || fail '--format-drive cannot be combined with manual device selections (including environment settings)'
 fi
 if [[ "$BOOT_MODE" == uefi ]]; then
     [[ -z "$BIOS_DISK" ]] || fail '--bios-disk is BIOS only'
@@ -205,13 +216,6 @@ select_device() {
     elif [[ "$value" != NA || "$optional" != yes ]]; then value=$(resolve_device "$value") || fail "invalid device for $role"; fi
     printf -v "$var" '%s' "$value"
 }
-print_menu
-select_device ROOT_PART Root no
-select_device BOOT_PART 'Separate unencrypted /boot' yes
-select_device SWAP_PART Swap yes
-if [[ "$BOOT_MODE" == uefi ]]; then select_device EFI_PART EFI no
-else select_device BIOS_DISK 'BIOS whole disk' no; fi
-
 field() { lsblk -dnro "$1" "$2" || fail "cannot inspect $2"; }
 signature() {
     local value status
@@ -228,6 +232,7 @@ uuid() {
     [[ "$u" =~ ^[a-zA-Z0-9-]+$ ]] || fail "invalid/missing UUID: $1"
     printf '%s\n' "$u"
 }
+validate_layout() {
 roles=("$ROOT_PART")
 [[ "$BOOT_PART" == NA ]] || roles+=("$BOOT_PART")
 [[ "$SWAP_PART" == NA ]] || roles+=("$SWAP_PART")
@@ -278,6 +283,7 @@ if [[ "$BOOT_MODE" == bios ]]; then
         *) fail 'BIOS disk must use MBR (dos) or GPT' ;;
     esac
 fi
+}
 # All mount-table queries are captured directly: process substitutions would hide failures.
 mount_table() { findmnt -rn -o TARGET || fail 'mount table inspection failed'; }
 assert_target_free() {
@@ -314,11 +320,80 @@ assert_devices_free() {
         done <<< "$rows"
     done
 }
+assert_format_drive_free() {
+    local rows node type current_sequence
+    [[ $(field MAJ:MIN "$BIOS_DISK") == "$identity" && $(field TYPE "$BIOS_DISK") == disk && $(field RO "$BIOS_DISK") == 0 ]] || fail 'format disk changed'
+    read -r current_sequence < "/sys/dev/block/$identity/diskseq" || fail 'cannot recheck disk sequence number'
+    [[ "$current_sequence" == "$diskseq" ]] || fail 'format disk was replaced'
+    [[ "$(realpath -m -- "$TARGET_MOUNT")" == "$TARGET_MOUNT" ]] || fail 'target changed to symlink'
+    assert_target_free
+    assert_devices_free
+    rows=$(lsblk -nrpo NAME,TYPE "$BIOS_DISK") || fail 'cannot inspect disk descendants'
+    while read -r node type; do
+        [[ "$type" == disk || "$type" == part ]] || fail "disk has an active device mapping: $node"
+    done <<< "$rows"
+}
+
+format_bios_drive() {
+    local answer expected identity diskseq rows node type cmd parts=()
+    [[ "$FORMAT_DRIVE" == /dev/* ]] || fail '--format-drive requires a whole disk path under /dev'
+    BIOS_DISK=$(resolve_device "$FORMAT_DRIVE") || fail 'cannot resolve format drive'
+    BOOT_PART=NA SWAP_PART=NA
+    roles=()
+    [[ $(field TYPE "$BIOS_DISK") == disk && $(field RO "$BIOS_DISK") == 0 ]] || fail 'format target must be a writable whole disk'
+    identity=$(field MAJ:MIN "$BIOS_DISK")
+    [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || fail 'invalid disk identity'
+    read -r diskseq < "/sys/dev/block/$identity/diskseq" || fail 'cannot read disk sequence number'
+    assert_format_drive_free
+    printf '\nFormat plan: ERASE %s; create MBR and one ext4 partition starting at 1 MiB.\n' "$BIOS_DISK"
+    printf 'Install target: %s; hostname: %s; microcode: %s; GNOME: %s\n' "$TARGET_MOUNT" "$HOSTNAME" "$CPU_UCODE" "$INSTALL_GNOME"
+    [[ "$DRY_RUN" != true ]] || exit 0
+    for cmd in sfdisk udevadm mkfs.ext4 mount mountpoint pacstrap genfstab arch-chroot find rm awk; do
+        command -v "$cmd" >/dev/null || fail "required command not found: $cmd"
+    done
+    expected="ERASE $BIOS_DISK AND INSTALL ARCH"
+    printf 'Type exactly this to continue: %s\n' "$expected"
+    read -r answer || fail 'EOF at format confirmation; aborted'
+    [[ "$answer" == "$expected" ]] || fail 'format confirmation mismatch; aborted'
+    assert_format_drive_free
+    sfdisk --lock --wipe always --wipe-partitions always "$BIOS_DISK" <<'PARTITIONS'
+label: dos
+
+start=1MiB, type=83, bootable
+PARTITIONS
+    udevadm settle
+    assert_format_drive_free
+    [[ $(field PTTYPE "$BIOS_DISK") == dos ]] || fail 'new MBR table not visible'
+    rows=$(lsblk -nrpo NAME,TYPE "$BIOS_DISK") || fail 'cannot inspect new partition'
+    while read -r node type; do
+        [[ "$type" != part ]] || parts+=("$node")
+    done <<< "$rows"
+    [[ ${#parts[@]} == 1 ]] || fail 'expected exactly one new partition'
+    ROOT_PART=$(resolve_device "${parts[0]}") || fail 'cannot resolve new partition'
+    mkfs.ext4 "$ROOT_PART"
+    udevadm settle
+}
+
+if [[ -n "$FORMAT_DRIVE" ]]; then
+    format_bios_drive
+else
+    print_menu
+    select_device ROOT_PART Root no
+    select_device BOOT_PART 'Separate unencrypted /boot' yes
+    select_device SWAP_PART Swap yes
+    if [[ "$BOOT_MODE" == uefi ]]; then select_device EFI_PART EFI no
+    else select_device BIOS_DISK 'BIOS whole disk' no; fi
+fi
+validate_layout
 assert_target_free
 assert_devices_free
 ROOT_UUID=$(uuid "$ROOT_PART")
 [[ "$SWAP_PART" == NA ]] || SWAP_UUID=$(uuid "$SWAP_PART")
-printf '\nInstall plan (NO FORMAT; root and separate boot contents WILL BE CLEARED)\n'
+if [[ -n "$FORMAT_DRIVE" ]]; then
+    printf '\nInstall plan (disk formatted; continuing with the new ext4 root)\n'
+else
+    printf '\nInstall plan (NO FORMAT; root and separate boot contents WILL BE CLEARED)\n'
+fi
 printf 'Mode: %s; encrypted root: %s\nRoot: %s\nBoot: %s\nSwap: %s\nEFI: %s (preserved)\nBIOS disk: %s\nTarget: %s\n' "$BOOT_MODE" "$ENCRYPTED" "$ROOT_PART" "$BOOT_PART" "$SWAP_PART" "${EFI_PART:-NA}" "${BIOS_DISK:-NA}" "$TARGET_MOUNT"
 printf 'Hostname: %s; user: %s; mapper: %s; bootloader ID: %s\nTimezone: %s; locale: %s; microcode: %s; GNOME: %s\n' "$HOSTNAME" "$USERNAME" "$ROOT_MAPPER_NAME" "$BOOTLOADER_ID" "$TIMEZONE" "$LOCALE" "$CPU_UCODE" "$INSTALL_GNOME"
 if [[ "$DRY_RUN" == true ]]; then
@@ -328,12 +403,14 @@ fi
 for cmd in mount mountpoint pacstrap genfstab arch-chroot find rm awk; do
     command -v "$cmd" >/dev/null || fail "required command not found: $cmd"
 done
-# Preserve the old encrypted confirmation phrase for existing users.
-if [[ "$ENCRYPTED" == true ]]; then expected="INSTALL ARCH LUKS NO FORMAT $ROOT_PART"
-else expected="INSTALL ARCH NO FORMAT $ROOT_PART"; fi
-printf '\nType exactly this to continue: %s\n' "$expected"
-read -r answer || fail 'EOF at confirmation; aborted'
-[[ "$answer" == "$expected" ]] || fail 'confirmation mismatch; aborted'
+if [[ -z "$FORMAT_DRIVE" ]]; then
+    # Preserve the old encrypted confirmation phrase for existing users.
+    if [[ "$ENCRYPTED" == true ]]; then expected="INSTALL ARCH LUKS NO FORMAT $ROOT_PART"
+    else expected="INSTALL ARCH NO FORMAT $ROOT_PART"; fi
+    printf '\nType exactly this to continue: %s\n' "$expected"
+    read -r answer || fail 'EOF at confirmation; aborted'
+    [[ "$answer" == "$expected" ]] || fail 'confirmation mismatch; aborted'
+fi
 # Recheck after interactive delay, before any unlocking/mounting/deleting.
 assert_target_free
 assert_devices_free
